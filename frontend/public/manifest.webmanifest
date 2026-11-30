@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "AgroSentinel Field Dashboard",
+  "short_name": "AgroSentinel",
+  "description": "Field conditions and clear irrigation advice.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f3f5ed",
+  "theme_color": "#f3f5ed",
+  "icons": [
+    {
+      "src": "/agro-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
