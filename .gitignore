@@ -6,6 +6,8 @@ venv/
 .env
 *.db
 *.sqlite3
+firmware/agrosentinel_node/secrets.h
+.pio/
 
 # Node / Frontend
 node_modules/
