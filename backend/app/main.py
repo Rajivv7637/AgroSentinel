@@ -1,0 +1,291 @@
+"""AgroSentinel API for telemetry storage and rainfall-aware irrigation advice."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Generator
+
+import httpx
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from sqlalchemy import DateTime, Float, Integer, String, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+DATABASE_URL = f"sqlite:///{Path(__file__).resolve().parents[1] / 'agrosentinel.db'}"
+SOIL_MOISTURE_THRESHOLD = 30.0
+RAINFALL_THRESHOLD_MM = 5.0
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False},
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Telemetry(Base):
+    __tablename__ = "telemetry"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    soil_moisture: Mapped[float] = mapped_column(Float, nullable=False)
+    temperature_c: Mapped[float] = mapped_column(Float, nullable=False)
+    humidity: Mapped[float] = mapped_column(Float, nullable=False)
+    crop_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+
+
+class TelemetryCreate(BaseModel):
+    soil_moisture: float = Field(ge=0, le=100)
+    temperature_c: float = Field(ge=-50, le=80)
+    humidity: float = Field(ge=0, le=100)
+    crop_type: str = Field(min_length=1, max_length=80)
+
+
+class TelemetryRead(TelemetryCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    timestamp: datetime
+
+    @field_serializer("timestamp")
+    def serialize_timestamp(self, value: datetime) -> datetime:
+        return as_utc(value)
+
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(
+    title="AgroSentinel API",
+    description="Sensor telemetry and rainfall-aware irrigation advice.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def as_utc(value: datetime) -> datetime:
+    """Normalize SQLite's naive datetimes and aware datetimes to UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def save_telemetry(db: Session, payload: TelemetryCreate, timestamp: datetime) -> Telemetry:
+    reading = Telemetry(
+        **payload.model_dump(),
+        timestamp=timestamp,
+    )
+    db.add(reading)
+    db.commit()
+    db.refresh(reading)
+    return reading
+
+
+@app.post("/api/telemetry", response_model=TelemetryRead, status_code=201)
+def create_telemetry(
+    payload: TelemetryCreate, db: Session = Depends(get_db)
+) -> Telemetry:
+    return save_telemetry(db, payload, datetime.now(timezone.utc))
+
+
+@app.get("/api/telemetry/latest")
+def get_latest_telemetry(db: Session = Depends(get_db)) -> dict[str, object]:
+    rows = list(
+        db.scalars(
+            select(Telemetry)
+            .order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
+            .limit(20)
+        )
+    )
+    latest = rows[0] if rows else None
+    return {
+        "latest": TelemetryRead.model_validate(latest) if latest else None,
+        "readings": [TelemetryRead.model_validate(row) for row in rows],
+    }
+
+
+@app.post("/api/telemetry/simulate")
+def simulate_telemetry(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Seed a realistic 20-sample history for dashboard development and demos."""
+    now = datetime.now(timezone.utc)
+    samples = [
+        (42.0, 25.1, 61.0),
+        (41.4, 25.3, 60.7),
+        (40.8, 25.6, 60.2),
+        (40.2, 25.9, 59.8),
+        (39.6, 26.1, 59.5),
+        (39.0, 26.4, 59.0),
+        (38.4, 26.6, 58.7),
+        (37.8, 26.8, 58.2),
+        (37.2, 27.0, 57.9),
+        (36.6, 27.2, 57.5),
+        (36.0, 27.4, 57.0),
+        (35.4, 27.5, 56.8),
+        (34.8, 27.7, 56.4),
+        (34.2, 27.8, 56.1),
+        (33.6, 28.0, 55.7),
+        (33.0, 28.1, 55.4),
+        (32.4, 28.2, 55.0),
+        (31.8, 28.3, 54.8),
+        (31.2, 28.4, 54.5),
+        (30.6, 28.5, 54.2),
+    ]
+    for index, (soil_moisture, temperature_c, humidity) in enumerate(samples):
+        save_telemetry(
+            db,
+            TelemetryCreate(
+                soil_moisture=soil_moisture,
+                temperature_c=temperature_c,
+                humidity=humidity,
+                crop_type="rice",
+            ),
+            now - timedelta(minutes=(len(samples) - index - 1) * 15),
+        )
+    latest = db.scalar(
+        select(Telemetry).order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
+    )
+    return {"seeded": len(samples), "latest": TelemetryRead.model_validate(latest)}
+
+
+async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
+    """Fetch and sum forecast precipitation for the next 48 hours."""
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": "precipitation",
+        "forecast_days": 3,
+        "timezone": "UTC",
+    }
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        response = await client.get(OPEN_METEO_URL, params=params)
+        response.raise_for_status()
+    payload = response.json()
+    hourly = payload.get("hourly", {})
+    times = hourly.get("time")
+    precipitation = hourly.get("precipitation")
+    if (
+        not isinstance(times, list)
+        or not isinstance(precipitation, list)
+        or not times
+        or len(times) != len(precipitation)
+    ):
+        raise ValueError("Open-Meteo response did not contain matching hourly forecast data")
+
+    now = datetime.now(timezone.utc)
+    end = now + timedelta(hours=48)
+    total = 0.0
+    for forecast_time, amount in zip(times, precipitation):
+        parsed_time = datetime.fromisoformat(str(forecast_time).replace("Z", "+00:00"))
+        parsed_time = as_utc(parsed_time)
+        if now <= parsed_time <= end:
+            total += float(amount or 0)
+    return round(total, 2)
+
+
+@app.get("/api/advisory")
+async def get_advisory(
+    lat: float = 26.68,
+    lon: float = 91.28,
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    latest = db.scalar(
+        select(Telemetry).order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
+    )
+    try:
+        precipitation_mm = await fetch_precipitation_48h(lat, lon)
+        forecast_source = "open-meteo"
+        forecast_available = True
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        precipitation_mm = None
+        forecast_source = "offline-fallback"
+        forecast_available = False
+
+    soil_moisture = latest.soil_moisture if latest else None
+    reasons: list[str] = []
+    if soil_moisture is None:
+        reasons.append("No soil reading is available; the decision uses rainfall context only.")
+    elif soil_moisture >= SOIL_MOISTURE_THRESHOLD:
+        reasons.append(
+            f"Soil moisture is {soil_moisture:.1f}%, at or above the {SOIL_MOISTURE_THRESHOLD:.0f}% threshold."
+        )
+    else:
+        reasons.append(
+            f"Soil moisture is {soil_moisture:.1f}%, below the {SOIL_MOISTURE_THRESHOLD:.0f}% threshold."
+        )
+
+    if forecast_available:
+        reasons.append(
+            f"The 48-hour forecast predicts {precipitation_mm:.1f} mm of precipitation; {RAINFALL_THRESHOLD_MM:.0f} mm or more is treated as meaningful rain."
+        )
+    else:
+        reasons.append("The weather forecast is unavailable; rainfall is treated as unknown.")
+
+    should_delay = (
+        soil_moisture is None and not forecast_available
+    ) or (
+        soil_moisture is not None and soil_moisture >= SOIL_MOISTURE_THRESHOLD
+    ) or (
+        forecast_available
+        and precipitation_mm is not None
+        and precipitation_mm >= RAINFALL_THRESHOLD_MM
+    )
+    if should_delay:
+        advice = "Delay Irrigation"
+        if soil_moisture is None and not forecast_available:
+            reasons.append(
+                "Delay watering until soil telemetry or a rainfall forecast is available."
+            )
+        else:
+            reasons.append(
+                "Delay watering because the soil is moist enough or meaningful rain is expected."
+            )
+    elif forecast_available:
+        advice = "Irrigate Now"
+        reasons.append("The soil is below its moisture threshold and meaningful rain is not forecast.")
+    else:
+        advice = "Irrigate Now"
+        reasons.append(
+            "With no usable forecast, this is a provisional recommendation based on the current soil reading; check local conditions."
+        )
+
+    return {
+        "advice": advice,
+        "reasoning": reasons,
+        "thresholds": {
+            "soil_moisture_percent": SOIL_MOISTURE_THRESHOLD,
+            "precipitation_48h_mm": RAINFALL_THRESHOLD_MM,
+        },
+        "soil_moisture": soil_moisture,
+        "precipitation_48h_mm": precipitation_mm,
+        "forecast_available": forecast_available,
+        "forecast_source": forecast_source,
+        "location": {"lat": lat, "lon": lon},
+    }
