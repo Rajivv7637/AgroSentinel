@@ -33,11 +33,14 @@ if _vercel_frontend and _vercel_frontend.strip():
         _vercel_origin = f"https://{_vercel_origin}"
     _default_cors_origins.append(_vercel_origin)
 
-CORS_ORIGINS = [
-    origin.strip().rstrip("/")
-    for origin in os.getenv("ALLOWED_ORIGINS", ",".join(_default_cors_origins)).split(",")
-    if origin.strip()
-]
+_configured_cors_origins = os.getenv("ALLOWED_ORIGINS", "").split(",")
+CORS_ORIGINS = list(
+    dict.fromkeys(
+        origin.strip().rstrip("/")
+        for origin in [*_default_cors_origins, *_configured_cors_origins]
+        if origin.strip()
+    )
+)
 
 engine = create_engine(
     DATABASE_URL,
@@ -116,6 +119,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/")
+def healthcheck() -> dict[str, str]:
+    return {"status": "ok", "service": "AgroSentinel API"}
 
 
 def as_utc(value: datetime) -> datetime:
