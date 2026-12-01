@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import math
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Generator
 
 import httpx
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 from sqlalchemy import DateTime, Float, Integer, String, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -19,6 +21,14 @@ DATABASE_URL = f"sqlite:///{Path(__file__).resolve().parents[1] / 'agrosentinel.
 SOIL_MOISTURE_THRESHOLD = 30.0
 RAINFALL_THRESHOLD_MM = 5.0
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "AGROSENTINEL_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
 
 engine = create_engine(
     DATABASE_URL,
@@ -49,6 +59,14 @@ class TelemetryCreate(BaseModel):
     temperature_c: float = Field(ge=-50, le=80)
     humidity: float = Field(ge=0, le=100)
     crop_type: str = Field(min_length=1, max_length=80)
+
+    @field_validator("crop_type")
+    @classmethod
+    def crop_type_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("crop_type must not be blank")
+        return value
 
 
 class TelemetryRead(TelemetryCreate):
@@ -84,7 +102,7 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -206,14 +224,17 @@ async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
         parsed_time = datetime.fromisoformat(str(forecast_time).replace("Z", "+00:00"))
         parsed_time = as_utc(parsed_time)
         if now <= parsed_time <= end:
-            total += float(amount or 0)
+            value = float(amount or 0)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Open-Meteo response contained invalid precipitation data")
+            total += value
     return round(total, 2)
 
 
 @app.get("/api/advisory")
 async def get_advisory(
-    lat: float = 26.68,
-    lon: float = 91.28,
+    lat: float = Query(default=26.68, ge=-90, le=90),
+    lon: float = Query(default=91.28, ge=-180, le=180),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     latest = db.scalar(

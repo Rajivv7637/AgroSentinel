@@ -47,13 +47,29 @@ $backendStderr = Join-Path $logDirectory 'uvicorn-error.log'
 $frontendStdout = Join-Path $logDirectory 'vite.log'
 $frontendStderr = Join-Path $logDirectory 'vite-error.log'
 
-$backendProcess = Start-Process -FilePath $backendPython `
-    -ArgumentList @('-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000', '--reload') `
-    -WorkingDirectory $backendPath `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput $backendStdout `
-    -RedirectStandardError $backendStderr `
-    -PassThru
+$originalCorsOrigins = $env:AGROSENTINEL_CORS_ORIGINS
+$corsOrigins = @('http://localhost:5173', 'http://127.0.0.1:5173', "http://${lanAddress}:5173")
+if (-not [string]::IsNullOrWhiteSpace($originalCorsOrigins)) {
+    $corsOrigins += $originalCorsOrigins -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+$env:AGROSENTINEL_CORS_ORIGINS = ($corsOrigins | Select-Object -Unique) -join ','
+try {
+    $backendProcess = Start-Process -FilePath $backendPython `
+        -ArgumentList @('-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000', '--reload') `
+        -WorkingDirectory $backendPath `
+        -WindowStyle Hidden `
+        -RedirectStandardOutput $backendStdout `
+        -RedirectStandardError $backendStderr `
+        -PassThru
+}
+finally {
+    if ($null -eq $originalCorsOrigins) {
+        Remove-Item Env:AGROSENTINEL_CORS_ORIGINS -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:AGROSENTINEL_CORS_ORIGINS = $originalCorsOrigins
+    }
+}
 
 $originalApiBaseUrl = $env:VITE_API_BASE_URL
 $apiBaseUrl = $originalApiBaseUrl

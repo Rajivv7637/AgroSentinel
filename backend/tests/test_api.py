@@ -156,7 +156,13 @@ def test_advisory_has_clean_offline_fallback(client, monkeypatch):
 def test_cors_allows_dashboard_origin(client):
     response = client.get("/api/telemetry/latest", headers={"Origin": "http://localhost:5173"})
 
-    assert response.headers["access-control-allow-origin"] == "*"
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_cors_rejects_unconfigured_origin(client):
+    response = client.get("/api/telemetry/latest", headers={"Origin": "https://example.com"})
+
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_advisory_uses_requested_location(client, monkeypatch):
