@@ -3,12 +3,33 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, FORECAST_CACHE, app, fetch_precipitation_48h, get_db
+from app.main import Base, FORECAST_CACHE, app, fetch_forecast_48h, fetch_precipitation_48h, get_db
+
+_real_async_client = httpx.AsyncClient
+
+
+class SyncASGITestClient:
+    """Sync test helper using ASGITransport without TestClient's portal thread."""
+
+    def request(self, method, path, **kwargs):
+        async def send_request():
+            transport = httpx.ASGITransport(app=app)
+            async with _real_async_client(
+                transport=transport, base_url="http://testserver"
+            ) as async_client:
+                return await async_client.request(method, path, **kwargs)
+
+        return asyncio.run(send_request())
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, **kwargs):
+        return self.request("POST", path, **kwargs)
 
 
 @pytest.fixture
@@ -31,11 +52,12 @@ def client():
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as test_client:
-        yield test_client
-    app.dependency_overrides.clear()
-    Base.metadata.drop_all(bind=test_engine)
-    test_engine.dispose()
+    try:
+        yield SyncASGITestClient()
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=test_engine)
+        test_engine.dispose()
 
 
 def test_create_telemetry_and_latest_returns_reading(client):
@@ -122,9 +144,9 @@ def test_advisory_uses_soil_and_48h_rain_thresholds(
     async def fake_forecast(lat, lon):
         assert lat == pytest.approx(26.68)
         assert lon == pytest.approx(91.28)
-        return rainfall
+        return rainfall, "open-meteo"
 
-    monkeypatch.setattr("app.main.fetch_precipitation_48h", fake_forecast)
+    monkeypatch.setattr("app.main.fetch_forecast_48h", fake_forecast)
     response = client.get("/api/advisory")
 
     assert response.status_code == 200
@@ -141,14 +163,14 @@ def test_advisory_has_clean_offline_fallback(client, monkeypatch):
             "offline", request=httpx.Request("GET", "https://api.open-meteo.com/v1/forecast")
         )
 
-    monkeypatch.setattr("app.main.fetch_precipitation_48h", unavailable_forecast)
+    monkeypatch.setattr("app.main.fetch_forecast_48h", unavailable_forecast)
     response = client.get("/api/advisory")
 
     assert response.status_code == 200
     body = response.json()
     assert body["forecast_available"] is False
     assert body["forecast_source"] == "offline-fallback"
-    assert body["fallback_reason"] == "ConnectError"
+    assert body["fallback_reason"].startswith("ConnectError")
     assert body["precipitation_48h_mm"] is None
     assert body["advice"] == "Delay Irrigation"
     assert any("forecast is unavailable" in reason for reason in body["reasoning"])
@@ -171,9 +193,9 @@ def test_advisory_uses_requested_location(client, monkeypatch):
 
     async def fake_forecast(lat, lon):
         requested.update(lat=lat, lon=lon)
-        return 0.0
+        return 0.0, "open-meteo"
 
-    monkeypatch.setattr("app.main.fetch_precipitation_48h", fake_forecast)
+    monkeypatch.setattr("app.main.fetch_forecast_48h", fake_forecast)
     response = client.get("/api/advisory?lat=27.0&lon=92.0")
 
     assert response.status_code == 200
@@ -182,6 +204,8 @@ def test_advisory_uses_requested_location(client, monkeypatch):
 
 
 def test_open_meteo_forecast_sums_only_next_48_hours(monkeypatch):
+    monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
+    monkeypatch.delenv("WEATHER_API_KEY", raising=False)
     now = datetime.now(timezone.utc)
     start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     times = [(start + timedelta(hours=hour)).isoformat() for hour in range(50)]
@@ -224,6 +248,8 @@ def test_open_meteo_forecast_sums_only_next_48_hours(monkeypatch):
 
 
 def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
+    monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
+    monkeypatch.delenv("WEATHER_API_KEY", raising=False)
     FORECAST_CACHE.clear()
     calls = 0
 
@@ -256,4 +282,130 @@ def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
     assert asyncio.run(fetch_precipitation_48h(26.681, 91.281)) == 2.5
     assert asyncio.run(fetch_precipitation_48h(26.684, 91.284)) == 2.5
     assert calls == 1
+    FORECAST_CACHE.clear()
+
+
+def test_openweathermap_sums_first_16_forecast_slots(monkeypatch):
+    FORECAST_CACHE.clear()
+    monkeypatch.setenv("OPENWEATHER_API_KEY", "test-key")
+    monkeypatch.delenv("WEATHER_API_KEY", raising=False)
+    requested = {}
+    slots = [{"rain": {"3h": 1.25}} for _ in range(16)] + [{"rain": {"3h": 99}}]
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"list": slots}
+
+    class FakeAsyncClient:
+        def __init__(self, timeout, headers):
+            requested.update(timeout=timeout, headers=headers)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, params):
+            requested.update(url=url, params=params)
+            return FakeResponse()
+
+    monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
+    assert asyncio.run(fetch_forecast_48h(26.68, 91.28)) == (20.0, "openweathermap")
+    assert requested["url"] == "https://api.openweathermap.org/data/2.5/forecast"
+    assert requested["params"] == {
+        "lat": 26.68,
+        "lon": 91.28,
+        "appid": "test-key",
+        "units": "metric",
+    }
+    assert requested["timeout"] == 15.0
+    FORECAST_CACHE.clear()
+
+
+def test_weather_api_key_alias_and_openmeteo_fallback(monkeypatch):
+    FORECAST_CACHE.clear()
+    monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
+    monkeypatch.setenv("WEATHER_API_KEY", "alias-key")
+    requested = []
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    "provider error",
+                    request=httpx.Request("GET", "https://weather.test"),
+                    response=httpx.Response(self.status_code),
+                )
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, timeout, headers):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, params):
+            requested.append((url, params))
+            if "openweathermap" in url:
+                return FakeResponse(401, {"message": "bad key"})
+            return FakeResponse(200, {
+                "hourly": {
+                    "time": [datetime.now(timezone.utc).isoformat()],
+                    "precipitation": [3.0],
+                }
+            })
+
+    monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
+    rainfall, source = asyncio.run(fetch_forecast_48h(26.68, 91.28))
+    assert rainfall == 3.0
+    assert source == "open-meteo"
+    assert requested[0][1]["appid"] == "alias-key"
+    assert requested[1][0] == "https://api.open-meteo.com/v1/forecast"
+    FORECAST_CACHE.clear()
+
+
+def test_openweathermap_defaults_missing_rain_to_zero(monkeypatch):
+    FORECAST_CACHE.clear()
+    monkeypatch.setenv("OPENWEATHER_API_KEY", "test-key")
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"list": [{}, {"rain": None}]}
+
+    class FakeAsyncClient:
+        def __init__(self, timeout, headers):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, params):
+            return FakeResponse()
+
+    monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
+    assert asyncio.run(fetch_forecast_48h(26.68, 91.28)) == (0.0, "openweathermap")
     FORECAST_CACHE.clear()

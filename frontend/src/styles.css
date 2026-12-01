@@ -123,6 +123,13 @@ tbody tr:last-child td { border-bottom: 0; }
 .soil-pill i { width: 5px; height: 5px; border-radius: 50%; }.soil-dry { color: #a96d36; background: #fbf1e6; }.soil-dry i { background: #d18d4a; }.soil-good { color: #4a7954; background: #edf6ec; }.soil-good i { background: #69a373; }
 .crop-cell { display: inline-flex; align-items: center; gap: 6px; text-transform: capitalize; color: #597562; }
 .empty-history { padding: 30px; text-align: center; color: #919c93; }
+.creator-card { margin-top: 28px; padding: 15px 18px; border: 1px solid #e3e9dd; border-radius: 13px; background: #fafbf6; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.creator-byline span { color: #929c91; font-size: 9px; letter-spacing: .7px; }
+.creator-byline p { margin: 3px 0 0; color: #415b4b; font: 600 12px Manrope, sans-serif; }
+.creator-links { display: flex; align-items: center; gap: 7px; }
+.creator-link { width: 31px; height: 31px; display: inline-grid; place-items: center; color: #627c67; border: 1px solid #e4eade; border-radius: 9px; background: #fff; transition: color .18s ease, background .18s ease, border-color .18s ease, transform .18s ease; }
+.creator-link:hover { color: #315c43; border-color: #cbd9c5; background: #f1f6eb; transform: translateY(-1px); }
+.creator-link:focus-visible { outline: 2px solid #8cae77; outline-offset: 2px; }
 .footer { display: flex; align-items: center; justify-content: space-between; gap: 15px; border-top: 1px solid #e4e9e1; color: #98a299; font-size: 9px; padding: 18px 2px 0; margin-top: 34px; }
 .footer-brand { color: #597466; display: inline-flex; align-items: center; gap: 6px; font-weight: 700; }
 .api-label { color: #9aa49b; font-family: monospace; }
@@ -138,6 +145,7 @@ tbody tr:last-child td { border-bottom: 0; }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .metric-card { min-height: 138px; padding: 14px; }
   .tools-grid { grid-template-columns: 1fr; }
+  .creator-card { margin-top: 23px; }
   .manual-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .section-heading { align-items: flex-end; }
   .footer { flex-wrap: wrap; }

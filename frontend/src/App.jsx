@@ -43,6 +43,9 @@ function Icon({ name, size = 20, ...props }) {
     arrow: <><path d="M7 17 17 7M7 7h10v10"/></>,
     check: <><path d="m5 12 4 4L19 6"/></>,
     cloud: <><path d="M20 16.2A4.5 4.5 0 0 0 18 7.5a6 6 0 0 0-11.5 1.7A4 4 0 0 0 7 17h12"/><path d="m9 20 1-2m4 2 1-2"/></>,
+    mail: <><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></>,
+    github: <><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 6v-3.9a3.4 3.4 0 0 0-.9-2.7c3-.3 6.1-1.5 6.1-6.7a5.2 5.2 0 0 0-1.4-3.6 4.8 4.8 0 0 0-.1-3.6S17.5 1.2 15 3a13.3 13.3 0 0 0-7 0C5.5 1.2 4.3 1.5 4.3 1.5a4.8 4.8 0 0 0-.1 3.6A5.2 5.2 0 0 0 2.8 8.7c0 5.2 3.1 6.4 6.1 6.7A3.4 3.4 0 0 0 8 18.1V22"/></>,
+    linkedin: <><path d="M4 9v11M4 5v.01M10 20v-6a3 3 0 0 1 6 0v6m0-6a3 3 0 0 1 6 0v6"/><rect x="2" y="2" width="20" height="20" rx="3"/></>,
   }
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -195,7 +198,7 @@ function App() {
             <span className="rain-icon"><Icon name="cloud" size={21} /></span>
             <p className="rain-label">RAIN IN NEXT 48 HOURS</p>
             <p className="rain-value">{advisory?.precipitation_48h_mm == null ? '—' : Number(advisory.precipitation_48h_mm).toFixed(1)}<span>mm</span></p>
-            <p className="rain-source">{advisory?.forecast_available ? 'Open-Meteo forecast' : 'Forecast unavailable'}</p>
+            <p className="rain-source">{advisory?.forecast_available ? `${advisory.forecast_source === 'openweathermap' ? 'OpenWeatherMap' : 'Open-Meteo'} forecast` : 'Forecast unavailable'}</p>
           </div>
           <div className="decision-orb orb-one" /><div className="decision-orb orb-two" />
         </section>
@@ -268,6 +271,14 @@ function App() {
           </div>
         </section>
 
+        <aside className="creator-card" aria-label="Creator credits">
+          <div className="creator-byline"><span>Built by</span><p>Rajiivv Ekka</p></div>
+          <nav className="creator-links" aria-label="Creator links">
+            <a className="creator-link" href="mailto:rajibekka84@gmail.com" aria-label="Email creator" title="Email"><Icon name="mail" size={16} /></a>
+            <a className="creator-link" href="https://github.com/Rajivv7637" target="_blank" rel="noopener noreferrer" aria-label="Creator on GitHub" title="GitHub"><Icon name="github" size={16} /></a>
+            <a className="creator-link" href="https://www.linkedin.com/in/rajib-ekka-3344a6419" target="_blank" rel="noopener noreferrer" aria-label="Creator on LinkedIn" title="LinkedIn"><Icon name="linkedin" size={16} /></a>
+          </nav>
+        </aside>
         <footer className="footer"><span className="footer-brand"><Icon name="leaf" size={15} /> AgroSentinel</span><span>Smarter water decisions start in the field.</span><span className="api-label">API · {API_BASE_URL.replace(/^https?:\/\//, '')}</span></footer>
       </main>
     </div>

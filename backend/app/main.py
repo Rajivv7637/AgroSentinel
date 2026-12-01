@@ -24,8 +24,9 @@ DATABASE_URL = f"sqlite:///{Path(__file__).resolve().parents[1] / 'agrosentinel.
 SOIL_MOISTURE_THRESHOLD = 30.0
 RAINFALL_THRESHOLD_MM = 5.0
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+OPENWEATHER_URL = "https://api.openweathermap.org/data/2.5/forecast"
 FORECAST_CACHE_TTL_SECONDS = 600
-FORECAST_CACHE: dict[tuple[float, float], tuple[float, float]] = {}
+FORECAST_CACHE: dict[tuple[float, float], tuple[float, float, str]] = {}
 logger = logging.getLogger(__name__)
 _default_cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 _vercel_frontend = (
@@ -216,43 +217,59 @@ def simulate_telemetry(db: Session = Depends(get_db)) -> dict[str, object]:
     return {"seeded": len(samples), "latest": TelemetryRead.model_validate(latest)}
 
 
-async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
-    """Fetch and sum forecast precipitation for the next 48 hours."""
-    cache_key = (round(latitude, 2), round(longitude, 2))
-    now_monotonic = time.monotonic()
-    for key, (stored_at, _) in list(FORECAST_CACHE.items()):
-        if now_monotonic - stored_at >= FORECAST_CACHE_TTL_SECONDS:
-            FORECAST_CACHE.pop(key, None)
-    cached = FORECAST_CACHE.get(cache_key)
-    if cached and now_monotonic - cached[0] < FORECAST_CACHE_TTL_SECONDS:
-        return cached[1]
+def _weather_error_reason(exc: Exception) -> str:
+    status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code:
+        return f"HTTP {status_code}"
+    return f"{type(exc).__name__}: {exc}"[:180]
 
-    params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "hourly": "precipitation",
-        "forecast_days": 3,
-        "timezone": "UTC",
-    }
+
+async def _fetch_json_with_retries(url: str, params: dict[str, object]) -> dict[str, object]:
     async with httpx.AsyncClient(
         timeout=15.0, headers={"User-Agent": "AgroSentinel/1.0"}
     ) as client:
         for attempt in range(3):
             try:
-                response = await client.get(OPEN_METEO_URL, params=params)
+                response = await client.get(url, params=params)
                 status_code = getattr(response, "status_code", 200)
                 if status_code == 429 or status_code >= 500:
                     if attempt < 2:
                         await asyncio.sleep(0.25 * (attempt + 1))
                         continue
                 response.raise_for_status()
-                break
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Weather provider response was not an object")
+                return payload
             except httpx.TransportError:
                 if attempt >= 2:
                     raise
                 await asyncio.sleep(0.25 * (attempt + 1))
-    payload = response.json()
+    raise RuntimeError("Weather provider retries exhausted")
+
+
+def _sum_openweather_48h(payload: dict[str, object]) -> float:
+    forecast_slots = payload.get("list")
+    if not isinstance(forecast_slots, list):
+        raise ValueError("OpenWeatherMap response did not contain forecast slots")
+    total = 0.0
+    for slot in forecast_slots[:16]:
+        if not isinstance(slot, dict):
+            raise ValueError("OpenWeatherMap forecast slot was invalid")
+        rain = slot.get("rain") or {}
+        if not isinstance(rain, dict):
+            raise ValueError("OpenWeatherMap rain data was invalid")
+        amount = float(rain.get("3h", 0.0) or 0.0)
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError("OpenWeatherMap response contained invalid precipitation data")
+        total += amount
+    return round(total, 2)
+
+
+def _sum_openmeteo_48h(payload: dict[str, object]) -> float:
     hourly = payload.get("hourly", {})
+    if not isinstance(hourly, dict):
+        raise ValueError("Open-Meteo response did not contain hourly forecast data")
     times = hourly.get("time")
     precipitation = hourly.get("precipitation")
     if (
@@ -274,9 +291,68 @@ async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
             if not math.isfinite(value) or value < 0:
                 raise ValueError("Open-Meteo response contained invalid precipitation data")
             total += value
-    result = round(total, 2)
-    FORECAST_CACHE[cache_key] = (time.monotonic(), result)
-    return result
+    return round(total, 2)
+
+
+async def fetch_forecast_48h(latitude: float, longitude: float) -> tuple[float, str]:
+    """Fetch the next 48 hours, preferring OpenWeatherMap when configured."""
+    cache_key = (round(latitude, 2), round(longitude, 2))
+    now_monotonic = time.monotonic()
+    for key, (stored_at, _, _) in list(FORECAST_CACHE.items()):
+        if now_monotonic - stored_at >= FORECAST_CACHE_TTL_SECONDS:
+            FORECAST_CACHE.pop(key, None)
+    cached = FORECAST_CACHE.get(cache_key)
+    if cached and now_monotonic - cached[0] < FORECAST_CACHE_TTL_SECONDS:
+        return cached[1], cached[2]
+
+    openweather_key = (
+        os.getenv("OPENWEATHER_API_KEY", "").strip()
+        or os.getenv("WEATHER_API_KEY", "").strip()
+    )
+    openweather_error: Exception | None = None
+    if openweather_key:
+        try:
+            payload = await _fetch_json_with_retries(
+                OPENWEATHER_URL,
+                {
+                    "lat": latitude,
+                    "lon": longitude,
+                    "appid": openweather_key,
+                    "units": "metric",
+                },
+            )
+            result = _sum_openweather_48h(payload)
+            FORECAST_CACHE[cache_key] = (time.monotonic(), result, "openweathermap")
+            return result, "openweathermap"
+        except Exception as exc:
+            openweather_error = exc
+            logger.warning("OpenWeatherMap failed; trying Open-Meteo (%s)", _weather_error_reason(exc))
+
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": "precipitation",
+        "forecast_days": 3,
+        "timezone": "UTC",
+    }
+    try:
+        payload = await _fetch_json_with_retries(OPEN_METEO_URL, params)
+        result = _sum_openmeteo_48h(payload)
+    except Exception as exc:
+        if openweather_error:
+            raise RuntimeError(
+                f"OpenWeatherMap {_weather_error_reason(openweather_error)}; "
+                f"Open-Meteo {_weather_error_reason(exc)}"
+            ) from exc
+        raise
+    FORECAST_CACHE[cache_key] = (time.monotonic(), result, "open-meteo")
+    return result, "open-meteo"
+
+
+async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
+    """Compatibility wrapper returning only the forecast precipitation total."""
+    precipitation, _ = await fetch_forecast_48h(latitude, longitude)
+    return precipitation
 
 
 @app.get("/api/advisory")
@@ -289,15 +365,13 @@ async def get_advisory(
         select(Telemetry).order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
     )
     try:
-        precipitation_mm = await fetch_precipitation_48h(lat, lon)
-        forecast_source = "open-meteo"
+        precipitation_mm, forecast_source = await fetch_forecast_48h(lat, lon)
         forecast_available = True
     except Exception as exc:
         precipitation_mm = None
         forecast_source = "offline-fallback"
         forecast_available = False
-        status_code = getattr(getattr(exc, "response", None), "status_code", None)
-        fallback_reason = f"HTTP {status_code}" if status_code else type(exc).__name__
+        fallback_reason = _weather_error_reason(exc)
         logger.warning("Open-Meteo fallback: %s", fallback_reason)
 
     soil_moisture = latest.soil_moisture if latest else None
