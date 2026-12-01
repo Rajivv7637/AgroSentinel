@@ -8,7 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, app, fetch_precipitation_48h, get_db
+from app.main import Base, FORECAST_CACHE, app, fetch_precipitation_48h, get_db
 
 
 @pytest.fixture
@@ -148,6 +148,7 @@ def test_advisory_has_clean_offline_fallback(client, monkeypatch):
     body = response.json()
     assert body["forecast_available"] is False
     assert body["forecast_source"] == "offline-fallback"
+    assert body["fallback_reason"] == "ConnectError"
     assert body["precipitation_48h_mm"] is None
     assert body["advice"] == "Delay Irrigation"
     assert any("forecast is unavailable" in reason for reason in body["reasoning"])
@@ -199,8 +200,8 @@ def test_open_meteo_forecast_sums_only_next_48_hours(monkeypatch):
             }
 
     class FakeAsyncClient:
-        def __init__(self, timeout):
-            requested["timeout"] = timeout
+        def __init__(self, timeout, headers):
+            requested.update(timeout=timeout, headers=headers)
 
         async def __aenter__(self):
             return self
@@ -216,5 +217,43 @@ def test_open_meteo_forecast_sums_only_next_48_hours(monkeypatch):
     total = asyncio.run(fetch_precipitation_48h(26.68, 91.28))
 
     assert total == 48.0
+    assert requested["timeout"] == 15.0
+    assert requested["headers"]["User-Agent"] == "AgroSentinel/1.0"
     assert requested["params"]["forecast_days"] == 3
     assert requested["params"]["hourly"] == "precipitation"
+
+
+def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
+    FORECAST_CACHE.clear()
+    calls = 0
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            now = datetime.now(timezone.utc)
+            return {"hourly": {"time": [now.isoformat()], "precipitation": [2.5]}}
+
+    class FakeAsyncClient:
+        def __init__(self, timeout, headers):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, params):
+            nonlocal calls
+            calls += 1
+            return FakeResponse()
+
+    monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
+    assert asyncio.run(fetch_precipitation_48h(26.681, 91.281)) == 2.5
+    assert asyncio.run(fetch_precipitation_48h(26.684, 91.284)) == 2.5
+    assert calls == 1
+    FORECAST_CACHE.clear()

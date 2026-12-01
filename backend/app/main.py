@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +24,9 @@ DATABASE_URL = f"sqlite:///{Path(__file__).resolve().parents[1] / 'agrosentinel.
 SOIL_MOISTURE_THRESHOLD = 30.0
 RAINFALL_THRESHOLD_MM = 5.0
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+FORECAST_CACHE_TTL_SECONDS = 600
+FORECAST_CACHE: dict[tuple[float, float], tuple[float, float]] = {}
+logger = logging.getLogger(__name__)
 _default_cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 _vercel_frontend = (
     os.getenv("VERCEL_FRONTEND_DOMAIN")
@@ -212,6 +218,15 @@ def simulate_telemetry(db: Session = Depends(get_db)) -> dict[str, object]:
 
 async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
     """Fetch and sum forecast precipitation for the next 48 hours."""
+    cache_key = (round(latitude, 2), round(longitude, 2))
+    now_monotonic = time.monotonic()
+    for key, (stored_at, _) in list(FORECAST_CACHE.items()):
+        if now_monotonic - stored_at >= FORECAST_CACHE_TTL_SECONDS:
+            FORECAST_CACHE.pop(key, None)
+    cached = FORECAST_CACHE.get(cache_key)
+    if cached and now_monotonic - cached[0] < FORECAST_CACHE_TTL_SECONDS:
+        return cached[1]
+
     params = {
         "latitude": latitude,
         "longitude": longitude,
@@ -219,9 +234,23 @@ async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
         "forecast_days": 3,
         "timezone": "UTC",
     }
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        response = await client.get(OPEN_METEO_URL, params=params)
-        response.raise_for_status()
+    async with httpx.AsyncClient(
+        timeout=15.0, headers={"User-Agent": "AgroSentinel/1.0"}
+    ) as client:
+        for attempt in range(3):
+            try:
+                response = await client.get(OPEN_METEO_URL, params=params)
+                status_code = getattr(response, "status_code", 200)
+                if status_code == 429 or status_code >= 500:
+                    if attempt < 2:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                        continue
+                response.raise_for_status()
+                break
+            except httpx.TransportError:
+                if attempt >= 2:
+                    raise
+                await asyncio.sleep(0.25 * (attempt + 1))
     payload = response.json()
     hourly = payload.get("hourly", {})
     times = hourly.get("time")
@@ -245,7 +274,9 @@ async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
             if not math.isfinite(value) or value < 0:
                 raise ValueError("Open-Meteo response contained invalid precipitation data")
             total += value
-    return round(total, 2)
+    result = round(total, 2)
+    FORECAST_CACHE[cache_key] = (time.monotonic(), result)
+    return result
 
 
 @app.get("/api/advisory")
@@ -261,10 +292,13 @@ async def get_advisory(
         precipitation_mm = await fetch_precipitation_48h(lat, lon)
         forecast_source = "open-meteo"
         forecast_available = True
-    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+    except Exception as exc:
         precipitation_mm = None
         forecast_source = "offline-fallback"
         forecast_available = False
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        fallback_reason = f"HTTP {status_code}" if status_code else type(exc).__name__
+        logger.warning("Open-Meteo fallback: %s", fallback_reason)
 
     soil_moisture = latest.soil_moisture if latest else None
     reasons: list[str] = []
@@ -325,5 +359,6 @@ async def get_advisory(
         "precipitation_48h_mm": precipitation_mm,
         "forecast_available": forecast_available,
         "forecast_source": forecast_source,
+        "fallback_reason": fallback_reason if not forecast_available else None,
         "location": {"lat": lat, "lon": lon},
     }
