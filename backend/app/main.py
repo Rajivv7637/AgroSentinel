@@ -294,7 +294,7 @@ def _sum_openmeteo_48h(payload: dict[str, object]) -> float:
     return round(total, 2)
 
 
-async def fetch_forecast_48h(latitude: float, longitude: float) -> tuple[float, str]:
+async def fetch_precipitation_48h(latitude: float, longitude: float) -> tuple[float, str]:
     """Fetch the next 48 hours, preferring OpenWeatherMap when configured."""
     cache_key = (round(latitude, 2), round(longitude, 2))
     now_monotonic = time.monotonic()
@@ -349,12 +349,6 @@ async def fetch_forecast_48h(latitude: float, longitude: float) -> tuple[float, 
     return result, "open-meteo"
 
 
-async def fetch_precipitation_48h(latitude: float, longitude: float) -> float:
-    """Compatibility wrapper returning only the forecast precipitation total."""
-    precipitation, _ = await fetch_forecast_48h(latitude, longitude)
-    return precipitation
-
-
 @app.get("/api/advisory")
 async def get_advisory(
     lat: float = Query(default=26.68, ge=-90, le=90),
@@ -365,7 +359,7 @@ async def get_advisory(
         select(Telemetry).order_by(Telemetry.timestamp.desc(), Telemetry.id.desc())
     )
     try:
-        precipitation_mm, forecast_source = await fetch_forecast_48h(lat, lon)
+        precipitation_mm, forecast_source = await fetch_precipitation_48h(lat, lon)
         forecast_available = True
     except Exception as exc:
         precipitation_mm = None

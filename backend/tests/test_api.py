@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, FORECAST_CACHE, app, fetch_forecast_48h, fetch_precipitation_48h, get_db
+from app.main import Base, FORECAST_CACHE, app, fetch_precipitation_48h, get_db
 
 _real_async_client = httpx.AsyncClient
 
@@ -153,7 +153,7 @@ def test_advisory_uses_soil_and_48h_rain_thresholds(
         assert lon == pytest.approx(91.28)
         return rainfall, "open-meteo"
 
-    monkeypatch.setattr("app.main.fetch_forecast_48h", fake_forecast)
+    monkeypatch.setattr("app.main.fetch_precipitation_48h", fake_forecast)
     response = client.get("/api/advisory")
 
     assert response.status_code == 200
@@ -170,7 +170,7 @@ def test_advisory_has_clean_offline_fallback(client, monkeypatch):
             "offline", request=httpx.Request("GET", "https://api.open-meteo.com/v1/forecast")
         )
 
-    monkeypatch.setattr("app.main.fetch_forecast_48h", unavailable_forecast)
+    monkeypatch.setattr("app.main.fetch_precipitation_48h", unavailable_forecast)
     response = client.get("/api/advisory")
 
     assert response.status_code == 200
@@ -202,7 +202,7 @@ def test_advisory_uses_requested_location(client, monkeypatch):
         requested.update(lat=lat, lon=lon)
         return 0.0, "open-meteo"
 
-    monkeypatch.setattr("app.main.fetch_forecast_48h", fake_forecast)
+    monkeypatch.setattr("app.main.fetch_precipitation_48h", fake_forecast)
     response = client.get("/api/advisory?lat=27.0&lon=92.0")
 
     assert response.status_code == 200
@@ -245,9 +245,10 @@ def test_open_meteo_forecast_sums_only_next_48_hours(monkeypatch):
             return FakeResponse()
 
     monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
-    total = asyncio.run(fetch_precipitation_48h(26.68, 91.28))
+    total, source = asyncio.run(fetch_precipitation_48h(26.68, 91.28))
 
     assert total == 48.0
+    assert source == "open-meteo"
     assert requested["timeout"] == 15.0
     assert requested["headers"]["User-Agent"] == "AgroSentinel/1.0"
     assert requested["params"]["forecast_days"] == 3
@@ -267,7 +268,7 @@ def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
             pass
 
         def json(self):
-            now = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc) + timedelta(hours=1)
             return {"hourly": {"time": [now.isoformat()], "precipitation": [2.5]}}
 
     class FakeAsyncClient:
@@ -282,12 +283,14 @@ def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
 
         async def get(self, url, params):
             nonlocal calls
+            if url != "https://api.open-meteo.com/v1/forecast":
+                pytest.fail(f"Unexpected weather request URL: {url}")
             calls += 1
             return FakeResponse()
 
     monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
-    assert asyncio.run(fetch_precipitation_48h(26.681, 91.281)) == 2.5
-    assert asyncio.run(fetch_precipitation_48h(26.684, 91.284)) == 2.5
+    assert asyncio.run(fetch_precipitation_48h(26.681, 91.281)) == (2.5, "open-meteo")
+    assert asyncio.run(fetch_precipitation_48h(26.684, 91.284)) == (2.5, "open-meteo")
     assert calls == 1
     FORECAST_CACHE.clear()
 
@@ -323,7 +326,7 @@ def test_openweathermap_sums_first_16_forecast_slots(monkeypatch):
             return FakeResponse()
 
     monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
-    assert asyncio.run(fetch_forecast_48h(26.68, 91.28)) == (20.0, "openweathermap")
+    assert asyncio.run(fetch_precipitation_48h(26.68, 91.28)) == (20.0, "openweathermap")
     assert requested["url"] == "https://api.openweathermap.org/data/2.5/forecast"
     assert requested["params"] == {
         "lat": 26.68,
@@ -370,17 +373,19 @@ def test_weather_api_key_alias_and_openmeteo_fallback(monkeypatch):
 
         async def get(self, url, params):
             requested.append((url, params))
-            if "openweathermap" in url:
+            if url == "https://api.openweathermap.org/data/2.5/forecast":
                 return FakeResponse(401, {"message": "bad key"})
+            if url != "https://api.open-meteo.com/v1/forecast":
+                pytest.fail(f"Unexpected weather request URL: {url}")
             return FakeResponse(200, {
                 "hourly": {
-                    "time": [datetime.now(timezone.utc).isoformat()],
+                    "time": [(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()],
                     "precipitation": [3.0],
                 }
             })
 
     monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
-    rainfall, source = asyncio.run(fetch_forecast_48h(26.68, 91.28))
+    rainfall, source = asyncio.run(fetch_precipitation_48h(26.68, 91.28))
     assert rainfall == 3.0
     assert source == "open-meteo"
     assert requested[0][1]["appid"] == "alias-key"
@@ -415,5 +420,5 @@ def test_openweathermap_defaults_missing_rain_to_zero(monkeypatch):
             return FakeResponse()
 
     monkeypatch.setattr("app.main.httpx.AsyncClient", FakeAsyncClient)
-    assert asyncio.run(fetch_forecast_48h(26.68, 91.28)) == (0.0, "openweathermap")
+    assert asyncio.run(fetch_precipitation_48h(26.68, 91.28)) == (0.0, "openweathermap")
     FORECAST_CACHE.clear()
