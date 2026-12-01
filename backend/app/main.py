@@ -21,12 +21,21 @@ DATABASE_URL = f"sqlite:///{Path(__file__).resolve().parents[1] / 'agrosentinel.
 SOIL_MOISTURE_THRESHOLD = 30.0
 RAINFALL_THRESHOLD_MM = 5.0
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+_default_cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+_vercel_frontend = (
+    os.getenv("VERCEL_FRONTEND_DOMAIN")
+    or os.getenv("VERCEL_FRONTEND_URL")
+    or os.getenv("VERCEL_URL")
+)
+if _vercel_frontend and _vercel_frontend.strip():
+    _vercel_origin = _vercel_frontend.strip().rstrip("/")
+    if not _vercel_origin.startswith(("http://", "https://")):
+        _vercel_origin = f"https://{_vercel_origin}"
+    _default_cors_origins.append(_vercel_origin)
+
 CORS_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        "AGROSENTINEL_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
-    ).split(",")
+    origin.strip().rstrip("/")
+    for origin in os.getenv("ALLOWED_ORIGINS", ",".join(_default_cors_origins)).split(",")
     if origin.strip()
 ]
 
