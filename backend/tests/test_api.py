@@ -12,6 +12,13 @@ from app.main import Base, FORECAST_CACHE, app, fetch_forecast_48h, fetch_precip
 _real_async_client = httpx.AsyncClient
 
 
+@pytest.fixture(autouse=True)
+def isolate_forecast_cache():
+    FORECAST_CACHE.clear()
+    yield
+    FORECAST_CACHE.clear()
+
+
 class SyncASGITestClient:
     """Sync test helper using ASGITransport without TestClient's portal thread."""
 
@@ -287,7 +294,7 @@ def test_open_meteo_forecast_cache_uses_rounded_coordinates(monkeypatch):
 
 def test_openweathermap_sums_first_16_forecast_slots(monkeypatch):
     FORECAST_CACHE.clear()
-    monkeypatch.setenv("OPENWEATHER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENWEATHER_API_KEY", "  test-key \n")
     monkeypatch.delenv("WEATHER_API_KEY", raising=False)
     requested = {}
     slots = [{"rain": {"3h": 1.25}} for _ in range(16)] + [{"rain": {"3h": 99}}]
@@ -331,7 +338,8 @@ def test_openweathermap_sums_first_16_forecast_slots(monkeypatch):
 def test_weather_api_key_alias_and_openmeteo_fallback(monkeypatch):
     FORECAST_CACHE.clear()
     monkeypatch.delenv("OPENWEATHER_API_KEY", raising=False)
-    monkeypatch.setenv("WEATHER_API_KEY", "alias-key")
+    monkeypatch.delenv("WEATHER_API_KEY", raising=False)
+    monkeypatch.setenv("WEATHER_API_KEY", " alias-key ")
     requested = []
 
     class FakeResponse:
